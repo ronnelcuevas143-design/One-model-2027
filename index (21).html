@@ -1,0 +1,156 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Fractal Model Scanner</title>
+<style>
+:root{--bg:#0f1720;--card:#17222e;--line:#253445;--tx:#e6edf3;--mu:#8a9bad;--up:#3fb68b;--dn:#e5604d;--am:#e0b341}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--tx);font:14px/1.45 system-ui,sans-serif;padding:12px;max-width:760px;margin:auto}
+h1{font-size:18px;margin:0 0 8px}.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0}
+label{color:var(--mu)}input[type=number]{width:70px;background:var(--card);color:var(--tx);border:1px solid var(--line);border-radius:6px;padding:5px}
+button{background:var(--am);color:#1a1405;border:0;border-radius:6px;padding:8px 14px;font-weight:700}button.g{background:var(--card);color:var(--tx);border:1px solid var(--line)}
+.tabs button{flex:1}.tabs button.on{background:var(--am);color:#1a1405}
+.c{background:var(--card);border:1px solid var(--line);border-left:4px solid var(--mu);border-radius:8px;padding:10px;margin:8px 0}
+.c.long{border-left-color:var(--up)}.c.short{border-left-color:var(--dn)}
+.t{display:flex;justify-content:space-between;font-weight:700}.m{color:var(--mu);font-size:12px}
+.b{display:inline-block;padding:1px 8px;border-radius:10px;font-size:12px;border:1px solid var(--line);margin-right:4px}
+.W{color:var(--up)}.L{color:var(--dn)}a{color:var(--am)}table{width:100%;border-collapse:collapse;margin:8px 0;font-size:13px}
+td,th{padding:5px 4px;border-bottom:1px solid var(--line);text-align:right}td:first-child,th:first-child{text-align:left}th{color:var(--mu);font-weight:500}
+.hide{display:none}
+</style></head><body>
+<h1>Fractal Model Scanner</h1>
+<div class="m">Daily bias (C2/C3 + EQ) → 4H closure then 15m CISD, or 1H closure then 5m CISD. Shows only aligned entries (other timeframe also confirms). All times are candle close times. Binance USDT perpetuals.</div>
+<div class="row"><label><input type="checkbox" id="long" checked> Long</label><label><input type="checkbox" id="short" checked> Short</label>
+<label><input type="checkbox" id="p4" checked> 4H/15m</label><label><input type="checkbox" id="p1" checked> 1H/5m</label>
+<label>Top <input type="number" id="top" value="50"> coins</label></div>
+<div class="row"><label>Balance $<input type="number" id="bal" value="100"></label><label>Risk $<input type="number" id="risk" value="1"></label>
+<button id="go">Scan</button><button class="g" id="clr">Restart forward test</button></div>
+<div class="m" id="st">Ready.</div>
+<div class="row tabs"><button class="on" data-t="scan">Scan</button><button class="g" data-t="hist">History</button><button class="g" data-t="stats">Stats</button><button class="g" data-t="bt">Backtest</button></div>
+<div id="scan"></div><div id="hist" class="hide"></div><div id="stats" class="hide"></div><div id="bt" class="hide"><div class="row"><label>Days <input type="number" id="days" value="30"></label><label>Fee % <input type="number" id="fee" value="0.05" step="0.01"></label><label>Min SL % <input type="number" id="minsl" value="0" step="0.1"></label><button id="btgo">Run backtest</button></div><div class="m">Replays the same rules candle by candle on Binance history (uses the Long/Short, pair and Top coins settings above, balance and risk too). Fee is per side (round trip is counted twice) and lowers every trade's R. Min SL % skips setups whose stop is tighter than that. Max 60 days.</div><div class="m" id="bts"></div><div id="btr"></div></div>
+<script>
+const API='https://fapi.binance.com/fapi/v1/',$=s=>document.querySelector(s);
+const DUR={'1d':864e5,'4h':144e5,'1h':36e5,'15m':9e5,'5m':3e5};
+let S=JSON.parse(localStorage.getItem('fm2')||'{}'),cards=[];
+let T0=+localStorage.getItem('fm2s')||0;if(!T0){T0=Date.now();localStorage.setItem('fm2s',T0)}
+const save=()=>localStorage.setItem('fm2',JSON.stringify(S));
+const K=async(s,i,l,st)=>{const r=await fetch(`${API}klines?symbol=${s}&interval=${i}&limit=${l}${st?'&startTime='+st:''}`);if(!r.ok)throw 0;return(await r.json()).map(k=>({t:k[0],o:+k[1],h:+k[2],l:+k[3],c:+k[4]}))};
+const mir=a=>a.map(k=>({t:k.t,o:-k.o,h:-k.l,l:-k.h,c:-k.c}));
+const cl=(a,i,now)=>a.filter(k=>k.t+DUR[i]<=now);
+// CISD: after a run of down candles, a candle body closes above the open of the first candle of the run
+const cisd=a=>{const r=[];let s=null,lo=0;a.forEach((k,i)=>{if(k.c<k.o){if(s==null){s=k.o;lo=k.l}else lo=Math.min(lo,k.l)}else if(s!=null){if(k.c>s)r.push({i,lo:Math.min(lo,k.l)});s=null}});return r};
+// bullish logic only; shorts are mirrored before calling
+function an(D,H4,H1,L,pair,now){
+ const n=D.length,X=D[n-2],W=D[n-3],V=D[n-4],T=D[n-1];
+ const c2=X.l<W.l&&X.c>W.l,c3=W.c<V.l&&X.c>Math.max(W.o,W.c);
+ if(!c2&&!c3)return null;
+ if(T.c<=(T.h+T.l)/2)return null; // price must hold above today's EQ
+ const bias=c2?'C2':'C3',h4=cl(H4,'4h',now),h1=cl(H1,'1h',now);
+ // C2 closure: candle sweeps previous candle's low and closes back above it (today only)
+ const c2c=(a,d)=>{let r=0;for(let i=1;i<a.length;i++){const k=a[i];if(k.t>=T.t&&k.l<a[i-1].l&&k.c>a[i-1].l)r=k.t+DUR[d]}return r};
+ const r4=c2c(h4,'4h'),r1=c2c(h1,'1h');
+ const e1=cisd(h1).filter(e=>h1[e.i].t>=T.t).pop(),c1=e1?1:0;
+ const is4=pair==='4H/15m',rt=is4?r4:r1,conf=is4?'4H closure':'1H closure';
+ if(!rt)return{stage:'bias',bias};
+ const li=is4?'15m':'5m',l=cl(L,li,now).filter(k=>k.t>=rt-8*DUR[li]);
+ const e=cisd(l).find(e=>l[e.i].t>=rt);
+ const base={bias,conf,rt,wl:T.l,both:is4?!!c1:!!r4};
+ if(!e||l[e.i].c<=e.lo)return{...base,stage:'reversal'};
+ const k=l[e.i],entry=k.c,sl=e.lo;
+ return{...base,stage:'entry',entry,sl,tp:entry+2*(entry-sl),et:k.t+DUR[li],ct:k.t};
+}
+const fx=(o,sg)=>({...o,wl:sg*o.wl,entry:o.entry&&sg*o.entry,sl:o.sl&&sg*o.sl,tp:o.tp&&sg*o.tp});
+async function scan(){
+ $('#st').textContent='Loading symbols...';
+ try{
+ const tk=await (await fetch(API+'ticker/24hr')).json();
+ const syms=tk.filter(x=>x.symbol.endsWith('USDT')&&!x.symbol.includes('_')).sort((a,b)=>b.quoteVolume-a.quoteVolume).slice(0,+$('#top').value||50).map(x=>x.symbol);
+ const dirs=[$('#long').checked&&'long',$('#short').checked&&'short'].filter(Boolean),prs=[$('#p4').checked&&'4H/15m',$('#p1').checked&&'1H/5m'].filter(Boolean);
+ const now=Date.now();cards=[];let done=0;
+ const job=async s=>{try{
+  const[D,H4,H1,L15,L5]=await Promise.all([K(s,'1d',6),K(s,'4h',12),K(s,'1h',30),prs.includes('4H/15m')?K(s,'15m',150):[],prs.includes('1H/5m')?K(s,'5m',300):[]]);
+  for(const d of dirs){const sg=d==='long'?1:-1,f=a=>sg>0?a:mir(a);
+   for(const p of prs){const r=an(f(D),f(H4),f(H1),f(p==='4H/15m'?L15:L5),p,now);if(!r)continue;
+    const o=fx(r,sg);Object.assign(o,{s,d,p});cards.push(o);
+    if(o.stage==='entry'){const id=[s,d,p,o.et].join('|');if(!S[id]&&o.et>=T0)S[id]={id,s,d,p,entry:o.entry,sl:o.sl,tp:o.tp,et:o.et,bias:o.bias,conf:o.conf,al:o.both,res:null,maxRR:0}}}}
+ }catch(e){}$('#st').textContent=`Scanning ${++done}/${syms.length}...`};
+ for(let i=0;i<syms.length;i+=6)await Promise.all(syms.slice(i,i+6).map(job));
+ $('#st').textContent='Resolving trades (1m candles)...';await resolve();save();
+ for(const c of cards.filter(c=>c.stage==='entry')){const id=[c.s,c.d,c.p,c.et].join('|');try{if(S[id]){c.res=S[id].res;c.ht=S[id].ht}else Object.assign(c,walk(c,await K(c.s,'1m',1000,c.et)))}catch(e){}}
+ $('#st').textContent='Last scan '+new Date().toLocaleTimeString()+' · '+cards.filter(c=>c.stage==='entry'&&c.both).length+' aligned entries · tracking since '+tm(T0);
+ }catch(e){$('#st').textContent='Error: could not reach Binance. Check your connection and scan again.'}
+ render();
+}
+const walk=(x,m,d=6e4)=>{const sg=x.d==='long'?1:-1,risk=Math.abs(x.entry-x.sl),E=sg*x.entry,SL=sg*x.sl,TP=sg*x.tp;let mx=x.maxRR||0;
+ for(const k of m){const hi=sg>0?k.h:-k.l,lo=sg>0?k.l:-k.h;if(lo<=SL)return{res:'L',ht:k.t+d,maxRR:mx};mx=Math.max(mx,(hi-E)/risk);if(hi>=TP)return{res:'W',ht:k.t+d,maxRR:mx}}
+ return{res:null,maxRR:mx}};
+async function resolve(){for(const x of Object.values(S).filter(x=>!x.res)){try{Object.assign(x,walk(x,await K(x.s,'1m',1000,x.et)))}catch(e){}}}
+const age=t=>{const m=Math.max(0,Math.floor((Date.now()-t)/6e4));return m<60?m+'m':Math.floor(m/60)+'h '+m%60+'m'};
+const tm=t=>new Date(t).toLocaleString([],{month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'});
+const tv=(s,i)=>`https://www.tradingview.com/chart/?symbol=BINANCE:${s}.P&interval=${i}`;
+const pr=v=>+v.toPrecision(5);
+function render(){
+ const o=c=>c.stage==='entry'?(c.res?2:3):c.stage==='reversal'?1:0,cs=cards.filter(c=>c.stage==='entry'&&c.both).sort((a,b)=>o(b)-o(a)||b.et-a.et);
+ $('#scan').innerHTML=cs.map(c=>`<div class="c ${c.d}"><div class="t"><span>${c.s} ${c.d.toUpperCase()}</span><span>${c.p}</span></div>
+ <div><span class="b">Bias ${c.bias}</span><span class="b">${c.stage==='bias'?'Waiting for intraday reversal':c.stage==='reversal'?'Reversal formed · waiting for continuation CISD':(c.res?(c.res==='W'?'TP hit '+tm(c.ht):'SL hit '+tm(c.ht)):'Entry live · '+age(c.et)+' ago')}</span>${c.both?`<span class="b" style="color:var(--am)">${c.p==='4H/15m'?'+ 1H CISD':'+ 4H closure'} aligned</span>`:''}${c.stage==='entry'&&c.et<T0?'<span class="b">Formed before start · not tracked</span>':''}</div>
+ ${c.stage!=='bias'?`<div class="m">Reversal: ${c.conf} at ${tm(c.rt)} · wick ${pr(c.wl)}</div>`:''}
+ ${c.stage==='entry'?`<div>Entry ${pr(c.entry)} · SL ${pr(c.sl)} · TP 2R ${pr(c.tp)}</div><div class="m">CISD candle closed ${tm(c.et)} (${age(c.et)} ago)</div>`:''}
+ <div class="m"><a target="_blank" href="${tv(c.s,c.p==='4H/15m'?15:5)}">${c.p==='4H/15m'?'15m':'5m'} chart</a> · <a target="_blank" href="${tv(c.s,60)}">1H</a></div></div>`).join('')||'<div class="m">No aligned entries right now. Scan again after the next 5m candle closes.</div>';
+ const h=Object.values(S).sort((a,b)=>b.et-a.et);
+ $('#hist').innerHTML=h.map(x=>`<div class="c ${x.d}"><div class="t"><span>${x.s} ${x.d.toUpperCase()} · ${x.p}</span><span class="${x.res||''}">${x.res==='W'?'WIN +2R':x.res==='L'?'LOSS -1R':'Open'}</span></div>
+ <div class="m">Entry ${pr(x.entry)} · SL ${pr(x.sl)} · TP ${pr(x.tp)} · ${x.conf}${x.al?' · aligned':''}</div>
+ <div class="m">Entered ${tm(x.et)}${x.ht?' · hit '+tm(x.ht):''} · max RR ${x.maxRR.toFixed(2)}</div></div>`).join('')||'<div class="m">No tracked trades yet.</div>';
+ stats();
+}
+const rr=x=>(x.res==='W'?2:-1)-(x.cost||0);
+function st(list){const d=list.filter(x=>x.res),w=d.filter(x=>x.res==='W').length,R=d.reduce((a,x)=>a+rr(x),0),b0=+$('#bal').value,rk=+$('#risk').value;
+ let c=b0;d.sort((a,b)=>a.ht-b.ht).forEach(x=>c+=c*(rk/b0)*rr(x));
+ return{n:d.length,w,wr:d.length?Math.round(100*w/d.length):0,R,fix:b0+R*rk,cmp:c,avg:d.length?d.reduce((a,x)=>a+x.maxRR,0)/d.length:0}}
+// one trade per coin per direction per day (earliest entry) so the same move on two pairs isn't counted twice
+const dd=l=>{const m={};[...l].sort((a,b)=>a.et-b.et).forEach(x=>{const k=x.s+x.d+new Date(x.et).toISOString().slice(0,10);if(!m[k])m[k]=x});return Object.values(m)};
+function stats(){const a=Object.values(S),u=dd(a),g=[['All',u],['Long',u.filter(x=>x.d==='long')],['Short',u.filter(x=>x.d==='short')],['4H/15m',a.filter(x=>x.p==='4H/15m')],['1H/5m',a.filter(x=>x.p==='1H/5m')],['Aligned',u.filter(x=>x.al)],['Not aligned',u.filter(x=>!x.al)]];
+ $('#stats').innerHTML=`<table><tr><th></th><th>Trades</th><th>Win%</th><th>R</th><th>Avg max RR</th></tr>${g.map(([n,l])=>{const s=st(l);return`<tr><td>${n}</td><td>${s.n}</td><td>${s.wr}%</td><td>${s.R}</td><td>${s.avg.toFixed(2)}</td></tr>`}).join('')}</table>
+ <table><tr><th>Balance</th><th>Fixed risk</th><th>Compounding</th></tr>${g.map(([n,l])=>{const s=st(l);return`<tr><td>${n}</td><td>$${s.fix.toFixed(2)}</td><td>$${s.cmp.toFixed(2)}</td></tr>`}).join('')}</table><div class="m">All, Long, Short, Aligned and Not aligned count one trade per coin per direction per day (the earliest entry). The 4H/15m and 1H/5m rows count every setup of that pair.</div>`}
+document.querySelectorAll('.tabs button').forEach(b=>b.onclick=()=>{document.querySelectorAll('.tabs button').forEach(x=>x.className=x===b?'on':'g');['scan','hist','stats','bt'].forEach(t=>$('#'+t).classList.toggle('hide',t!==b.dataset.t))});
+$('#go').onclick=scan;$('#clr').onclick=()=>{if(confirm('Delete history and start the forward test from now?')){S={};T0=Date.now();localStorage.setItem('fm2s',T0);save();render();$('#st').textContent='Forward test started '+tm(T0)}};
+['bal','risk'].forEach(i=>$('#'+i).oninput=stats);
+// ---------- BACKTEST ----------
+const KH=async(s,i,from)=>{const o=[];let st=from;while(st<Date.now()){let r;for(let a=0;a<4;a++){r=await fetch(`${API}klines?symbol=${s}&interval=${i}&limit=1500&startTime=${st}`);if(r.ok)break;await new Promise(z=>setTimeout(z,2000*(a+1)))}if(!r.ok)throw 0;const j=await r.json();if(!j.length)break;j.forEach(k=>o.push({t:k[0],o:+k[1],h:+k[2],l:+k[3],c:+k[4]}));st=j[j.length-1][0]+1;if(j.length<1500)break}return o};
+const ub=(a,x)=>{let l=0,h=a.length;while(l<h){const m=(l+h)>>1;if(a[m].t<=x)l=m+1;else h=m}return l};
+async function btCoin(s,days,dirs,prs,fee,minsl){
+ const t0=Date.now(),st=Math.floor(t0/864e5)*864e5-days*864e5,n15=prs.includes('4H/15m');
+ const raw={D:await KH(s,'1d',st-8*864e5),H4:await KH(s,'4h',st-864e5),H1:await KH(s,'1h',st-864e5),L15:n15?await KH(s,'15m',st-864e5):[],L5:await KH(s,'5m',st-864e5)};
+ const M={1:raw,'-1':{D:mir(raw.D),H4:mir(raw.H4),H1:mir(raw.H1),L15:mir(raw.L15),L5:mir(raw.L5)}},out=[];
+ for(let day=st;day<t0;day+=864e5){
+  const di=raw.D.findIndex(k=>k.t===day);if(di<3)continue;
+  const live=dirs.map(d=>d==='long'?1:-1).filter(g=>{const D=M[g].D,X=D[di-1],W=D[di-2],V=D[di-3];return(X.l<W.l&&X.c>W.l)||(W.c<V.l&&X.c>Math.max(W.o,W.c))});
+  if(!live.length)continue;
+  const found={};let j=ub(raw.L5,day-1),hi=-1e18,lo=1e18,o5=null;
+  for(;j<raw.L5.length&&raw.L5[j].t<day+864e5;j++){
+   const k=raw.L5[j],now=k.t+3e5;if(now>t0)break;
+   if(o5==null)o5=k.o;hi=Math.max(hi,k.h);lo=Math.min(lo,k.l);
+   for(const g of live)for(const p of prs){
+    const key=g+p,is4=p==='4H/15m';if(found[key]||(is4&&now%9e5))continue;
+    const m=M[g],Tm=g>0?{t:day,o:o5,h:hi,l:lo,c:k.c}:{t:day,o:-o5,h:-lo,l:-hi,c:-k.c};
+    const i4=ub(m.H4,now-144e5),i1=ub(m.H1,now-36e5),Lr=is4?m.L15:m.L5,il=ub(Lr,now-(is4?9e5:3e5));
+    const r=an([m.D[di-3],m.D[di-2],m.D[di-1],Tm],m.H4.slice(Math.max(0,i4-12),i4),m.H1.slice(Math.max(0,i1-30),i1),Lr.slice(Math.max(0,il-(is4?150:300)),il),p,now);
+    if(r&&r.stage==='entry'){const o=fx(r,g),pc=Math.abs(o.entry-o.sl)/o.entry*100;if(pc<minsl)continue;found[key]=1;const x={s,d:g>0?'long':'short',p,entry:o.entry,sl:o.sl,tp:o.tp,et:o.et,al:o.both,maxRR:0,cost:2*fee/pc};
+     Object.assign(x,walk(x,raw.L5.slice(ub(raw.L5,o.et-1)),3e5));out.push(x)}}}}
+ return out}
+function btShow(B){
+ const al=B.filter(x=>x.al),u=dd(al),rk=+$('#risk').value,
+ g=[['Aligned (Scan tab)',u],['· Long',u.filter(x=>x.d==='long')],['· Short',u.filter(x=>x.d==='short')],['· 4H/15m',al.filter(x=>x.p==='4H/15m')],['· 1H/5m',al.filter(x=>x.p==='1H/5m')],['Not aligned',dd(B.filter(x=>!x.al))],['All',dd(B)]];
+ const hb=[0,1,2,3,4,5].map(i=>{const s=st(u.filter(x=>Math.floor(new Date(x.et).getHours()/4)===i));return`<tr><td>${i*4}:00-${i*4+4}:00</td><td>${s.n}</td><td>${s.wr}%</td><td>${s.R.toFixed(1)}</td></tr>`}).join('');
+ $('#btr').innerHTML=`<table><tr><th></th><th>Trades</th><th>Win</th><th>Loss</th><th>Win%</th><th>R</th><th>Profit $</th></tr>${g.map(([n,l])=>{const s=st(l);return`<tr><td>${n}</td><td>${s.n}</td><td>${s.w}</td><td>${s.n-s.w}</td><td>${s.wr}%</td><td>${s.R.toFixed(1)}</td><td class="${s.R>=0?'W':'L'}">${(s.R*rk).toFixed(2)}</td></tr>`}).join('')}</table>
+ <table><tr><th>Final balance</th><th>Fixed risk</th><th>Compounding</th></tr>${g.map(([n,l])=>{const s=st(l);return`<tr><td>${n}</td><td>$${s.fix.toFixed(2)}</td><td>$${s.cmp.toFixed(2)}</td></tr>`}).join('')}</table>
+ <table><tr><th>Aligned entry time (your clock)</th><th>Trades</th><th>Win%</th><th>R</th></tr>${hb}</table>
+ <div class="m">Win = +2R, loss = -1R, each reduced by the fee cost. Aligned/Long/Short/Not aligned/All count one trade per coin per direction per day (earliest entry); pair rows count every entry. Max one entry per coin, direction and pair per day. SL and TP in the same 5m candle count as SL. Trades still open are not counted. Coins are today's top by volume, so results can look better than real life.</div>`}
+async function btRun(){
+ const days=Math.min(60,+$('#days').value||30),dirs=[$('#long').checked&&'long',$('#short').checked&&'short'].filter(Boolean),prs=[$('#p4').checked&&'4H/15m',$('#p1').checked&&'1H/5m'].filter(Boolean);
+ if(!dirs.length||!prs.length)return;$('#btgo').disabled=true;$('#btr').innerHTML='';const B=[];
+ try{const tk=await (await fetch(API+'ticker/24hr')).json();
+  const syms=tk.filter(x=>x.symbol.endsWith('USDT')&&!x.symbol.includes('_')).sort((a,b)=>b.quoteVolume-a.quoteVolume).slice(0,+$('#top').value||50).map(x=>x.symbol);let done=0;
+  const run=async s=>{try{B.push(...await btCoin(s,days,dirs,prs,+$('#fee').value||0,+$('#minsl').value||0))}catch(e){}$('#bts').textContent=`Backtest ${++done}/${syms.length} coins · ${B.length} entries found`};
+  for(let i=0;i<syms.length;i+=3)await Promise.all(syms.slice(i,i+3).map(run));
+  btShow(B);$('#bts').textContent=`Done: last ${days} days, ${syms.length} coins, ${B.length} entries.`}
+ catch(e){$('#bts').textContent='Error: could not reach Binance.'}
+ $('#btgo').disabled=false}
+$('#btgo').onclick=btRun;
+render();
+</script></body></html>
